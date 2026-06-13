@@ -1,3 +1,4 @@
+// ignore_for_file: avoid_print
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -136,7 +137,242 @@ class PdfPrintingService implements PrintService {
     Uint8List docBytes,
     SheetSize sheetSize,
   ) async {
+    String? backupBase64;
+    final bool isWindows = Platform.isWindows;
+    final tempDir = Directory.systemTemp;
+    final scriptFile = File('${tempDir.path}/manage_devmode.ps1');
+
     try {
+      if (isWindows) {
+        await scriptFile.writeAsString('''
+param (
+    [string]\$Action,
+    [string]\$PrinterName,
+    [double]\$WidthMm,
+    [double]\$HeightMm,
+    [string]\$BackupBase64
+)
+
+\$code = @"
+using System;
+using System.Runtime.InteropServices;
+
+public class Win32Printer {
+    [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern int OpenPrinter(string pPrinterName, out IntPtr phPrinter, IntPtr pDefault);
+
+    [DllImport("winspool.drv", SetLastError = true)]
+    public static extern int ClosePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern int DocumentProperties(IntPtr hWnd, IntPtr hPrinter, string pDeviceName, IntPtr pDevModeOutput, IntPtr pDevModeInput, int fMode);
+
+    public static byte[] GetDefaultDevMode(string printerName) {
+        IntPtr hPrinter = IntPtr.Zero;
+        try {
+            int ret = OpenPrinter(printerName, out hPrinter, IntPtr.Zero);
+            if (ret == 0) return null;
+
+            int size = DocumentProperties(IntPtr.Zero, hPrinter, printerName, IntPtr.Zero, IntPtr.Zero, 0);
+            if (size <= 0) return null;
+
+            IntPtr pDevMode = Marshal.AllocCoTaskMem(size);
+            ret = DocumentProperties(IntPtr.Zero, hPrinter, printerName, pDevMode, IntPtr.Zero, 2); // DM_OUT_BUFFER
+            if (ret >= 0) {
+                byte[] bytes = new byte[size];
+                Marshal.Copy(pDevMode, bytes, 0, size);
+                return bytes;
+            }
+            return null;
+        } finally {
+            if (hPrinter != IntPtr.Zero) ClosePrinter(hPrinter);
+        }
+    }
+}
+"@
+
+\$notifyCode = @"
+using System;
+using System.Runtime.InteropServices;
+
+public class Win32Notifier {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool SendNotifyMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+
+    private static readonly IntPtr HWND_BROADCAST = (IntPtr)0xffff;
+    private const uint WM_DEVMODECHANGE = 0x001B;
+
+    public static void Notify(string printerName) {
+        SendNotifyMessage(HWND_BROADCAST, WM_DEVMODECHANGE, IntPtr.Zero, printerName);
+    }
+}
+"@
+
+\$regKeys = @("HKCU:\\Printers\\DevModes2", "HKCU:\\Printers\\DevModePerUser")
+
+function Set-Int16(\$arr, \$offset, \$value) {
+    \$b = [System.BitConverter]::GetBytes([Int16]\$value)
+    \$arr[\$offset] = \$b[0]
+    \$arr[\$offset + 1] = \$b[1]
+}
+
+function Get-Int32(\$arr, \$offset) {
+    return [System.BitConverter]::ToInt32(\$arr, \$offset)
+}
+
+function Set-Int32(\$arr, \$offset, \$value) {
+    \$b = [System.BitConverter]::GetBytes([Int32]\$value)
+    \$arr[\$offset] = \$b[0]
+    \$arr[\$offset + 1] = \$b[1]
+    \$arr[\$offset + 2] = \$b[2]
+    \$arr[\$offset + 3] = \$b[3]
+}
+
+if (\$Action -eq "set") {
+    \$val = \$null
+    \$valKey = \$null
+    
+    foreach (\$rk in \$regKeys) {
+        \$v = (Get-ItemProperty -Path \$rk -ErrorAction SilentlyContinue).\$PrinterName
+        if (\$v -ne \$null) {
+            \$val = \$v
+            \$valKey = \$rk
+            break
+        }
+    }
+    
+    \$originalBackup = "NONE"
+    if (\$val -eq \$null) {
+        if (-not ([System.Management.Automation.PSTypeName]"Win32Printer").Type) {
+            Add-Type -TypeDefinition \$code -ErrorAction SilentlyContinue
+        }
+        \$val = [Win32Printer]::GetDefaultDevMode(\$PrinterName)
+    } else {
+        \$originalBackup = "\$valKey|\$([Convert]::ToBase64String(\$val))"
+    }
+
+    if (\$val -eq \$null) {
+        Write-Error "Could not retrieve DEVMODE for printer \$PrinterName"
+        exit 1
+    }
+
+    # Query printer paper sizes to find the matched paper size RawKind ID
+    \$paperSizeId = 0
+    try {
+        [System.Reflection.Assembly]::LoadWithPartialName("System.Drawing") | Out-Null
+        \$settings = New-Object System.Drawing.Printing.PrinterSettings
+        \$settings.PrinterName = \$PrinterName
+        
+        \$targetW = \$WidthMm
+        \$targetH = \$HeightMm
+        \$tolerance = 1.5
+        
+        foreach (\$ps in \$settings.PaperSizes) {
+            \$wMm = [Math]::Round(\$ps.Width * 0.254, 1)
+            \$hMm = [Math]::Round(\$ps.Height * 0.254, 1)
+            
+            \$matchNormal = [Math]::Abs(\$wMm - \$targetW) -le \$tolerance -and [Math]::Abs(\$hMm - \$targetH) -le \$tolerance
+            \$matchFlipped = [Math]::Abs(\$wMm - \$targetH) -le \$tolerance -and [Math]::Abs(\$hMm - \$targetW) -le \$tolerance
+            
+            if (\$matchNormal -or \$matchFlipped) {
+                \$paperSizeId = \$ps.RawKind
+                break
+            }
+        }
+    } catch {}
+
+    \$modifiedBytes = \$val.Clone()
+    \$fields = Get-Int32 \$modifiedBytes 72
+    \$fields = \$fields -bor (0x1 -bor 0x2 -bor 0x4 -bor 0x8)
+    Set-Int32 \$modifiedBytes 72 \$fields
+
+    \$w = [Int16][Math]::Round(\$WidthMm * 10)
+    \$h = [Int16][Math]::Round(\$HeightMm * 10)
+
+    \$orient = [Int16]1
+    if (\$w -gt \$h) {
+        \$orient = [Int16]2
+    }
+
+    Set-Int16 \$modifiedBytes 76 \$orient
+    Set-Int16 \$modifiedBytes 78 \$paperSizeId
+    Set-Int16 \$modifiedBytes 80 \$h
+    Set-Int16 \$modifiedBytes 82 \$w
+
+    foreach (\$rk in \$regKeys) {
+        Set-ItemProperty -Path \$rk -Name \$PrinterName -Value \$modifiedBytes -ErrorAction SilentlyContinue
+    }
+    
+    # Broadcast notification to invalidate winspool cache in running apps
+    if (-not ([System.Management.Automation.PSTypeName]"Win32Notifier").Type) {
+        Add-Type -TypeDefinition \$notifyCode -ErrorAction SilentlyContinue
+    }
+    [Win32Notifier]::Notify(\$PrinterName)
+    
+    Write-Output "BACKUP:\$originalBackup"
+}
+elseif (\$Action -eq "restore") {
+    if (\$BackupBase64 -eq "NONE" -or \$BackupBase64 -eq \$null -or \$BackupBase64 -eq "") {
+        foreach (\$rk in \$regKeys) {
+            Remove-ItemProperty -Path \$rk -Name \$PrinterName -ErrorAction SilentlyContinue
+        }
+    } else {
+        \$parts = \$BackupBase64.Split('|')
+        if (\$parts.Length -eq 2) {
+            \$keyPath = \$parts[0]
+            \$bytes = [Convert]::FromBase64String(\$parts[1])
+            Set-ItemProperty -Path \$keyPath -Name \$PrinterName -Value \$bytes -ErrorAction SilentlyContinue
+            
+            foreach (\$rk in \$regKeys) {
+                if (\$rk -ne \$keyPath) {
+                    Remove-ItemProperty -Path \$rk -Name \$PrinterName -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    
+    # Broadcast notification to invalidate winspool cache in running apps after restore
+    if (-not ([System.Management.Automation.PSTypeName]"Win32Notifier").Type) {
+        Add-Type -TypeDefinition \$notifyCode -ErrorAction SilentlyContinue
+    }
+    [Win32Notifier]::Notify(\$PrinterName)
+    
+    Write-Output "RESTORED"
+}
+''');
+
+        // 2. Run PowerShell tool to apply settings and return backup
+        final targetMm = sheetSize.convertTo(MeasurementUnit.mm);
+        final result = await Process.run('powershell', [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptFile.path,
+          '-Action',
+          'set',
+          '-PrinterName',
+          printer.name,
+          '-WidthMm',
+          targetMm.width.toString(),
+          '-HeightMm',
+          targetMm.height.toString(),
+        ]);
+
+        print('--- PowerShell SET Action ---');
+        print('Exit Code: ${result.exitCode}');
+        print('Stdout:\n${result.stdout}');
+        print('Stderr:\n${result.stderr}');
+
+        if (result.exitCode == 0) {
+          final output = result.stdout.toString().trim();
+          final match = RegExp(r'BACKUP:(.*)').firstMatch(output);
+          if (match != null) {
+            backupBase64 = match.group(1)?.trim();
+          }
+        }
+      }
+
       final pageFormat = PdfPageFormat(
         sheetSize.widthInPoints,
         sheetSize.heightInPoints,
@@ -152,12 +388,44 @@ class PdfPrintingService implements PrintService {
 
       return await Printing.directPrintPdf(
         printer: targetPrinter,
-        onLayout: (PdfPageFormat format) async => docBytes,
+        onLayout: (PdfPageFormat format) async {
+          print('--- Dart onLayout Callback ---');
+          print('DC Page size width: ${format.width} (${(format.width / 72 * 25.4).toStringAsFixed(1)} mm)');
+          print('DC Page size height: ${format.height} (${(format.height / 72 * 25.4).toStringAsFixed(1)} mm)');
+          print('DC Margins: L=${format.marginLeft}, T=${format.marginTop}, R=${format.marginRight}, B=${format.marginBottom}');
+          return docBytes;
+        },
         format: pageFormat,
         usePrinterSettings: true,
       );
     } catch (e) {
+      print('--- directPrint Exception: $e ---');
       return false;
+    } finally {
+      if (isWindows && backupBase64 != null) {
+        // Delay restoring registry to allow the spooler to fully process the job.
+        print('--- Delaying registry restore by 5 seconds ---');
+        await Future.delayed(const Duration(seconds: 5));
+
+        // 3. Restore the original DEVMODE back to registry
+        final restoreResult = await Process.run('powershell', [
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptFile.path,
+          '-Action',
+          'restore',
+          '-PrinterName',
+          printer.name,
+          '-BackupBase64',
+          backupBase64,
+        ]);
+        print('--- PowerShell RESTORE Action ---');
+        print('Exit Code: ${restoreResult.exitCode}');
+        print('Stdout:\n${restoreResult.stdout}');
+        print('Stderr:\n${restoreResult.stderr}');
+      }
     }
   }
 
