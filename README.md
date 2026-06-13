@@ -90,6 +90,20 @@ During development, standard printing methods failed, resulting in alignment dis
 * **The Solution**:
   - We added a **5-second asynchronous delay** (`await Future.delayed(const Duration(seconds: 5))`) in our restoration helper function before running the restore PowerShell command. This ensures the spooler has fully processed the job settings.
 
+### Challenge 5: Concurrency Registry Override Conflicts
+* **The Problem**:
+  - Because the printer preference registry key (`DevModes2`) is a single global state per printer, if the user triggers multiple direct print jobs concurrently, the settings of the different jobs will clash and overwrite each other (e.g. Job B restoring preferences while Job A is starting).
+* **The Solution**:
+  - We implemented a **Serialized Print Queue (Mutex)** inside `PdfPrintingService` using a Future chain lock (`_printLock = _printLock.then(...)`).
+  - This ensures that subsequent calls to `directPrint` queue themselves and only execute after the previous print job's 5-second restoration delay has completed and the registry is clean.
+
+### Challenge 6: Unexpected Application Termination (App Crash)
+* **The Problem**:
+  - If the application crashes, gets terminated by the system, or suffers a power loss during the active 5-second print job setting override, the registry backup restore step is skipped. The user's printer is left in a state configured to the custom sheet layout permanently.
+* **The Solution**:
+  - **Self-Healing Registry Recovery on Startup**: During a print job's `set` operation, the PowerShell script writes the Base64 configuration backup to a dedicated backup registry key `HKCU:\Printers\DevModeBackup` matching the printer's name. It only deletes this entry upon successful restoration.
+  - When `PdfPrintingService` is instantiated on application startup, the constructor triggers `_healRegistryOnStartup()`, which runs a PowerShell script to scan `HKCU:\Printers\DevModeBackup`. If it finds any leftover entries, it restores them back to their printers and deletes the backup key.
+
 ---
 
 ## 🛠️ Step-by-Step Print Lifecycle
@@ -101,13 +115,15 @@ sequenceDiagram
     participant D as Dart Service
     participant PS as PowerShell Script
     participant R as Registry (DevModes2)
+    participant B as Registry (DevModeBackup)
     participant N as Win32 Notification
     participant C as Print Plugin (C++)
     participant SP as Print Spooler
     
     D->>PS: Execute -Action set
-    PS->>R: Read current settings & Backup as Base64
+    PS->>R: Read current settings
     PS->>PS: Query Form matching 180x300mm to get RawKind ID (10000)
+    PS->>B: Write original DEVMODE backup (Self-Healing)
     PS->>R: Modify dimensions & dmPaperSize = 10000
     PS->>N: Broadcast WM_DEVMODECHANGE
     N-->>C: Clears winspool.drv Cache
@@ -118,6 +134,7 @@ sequenceDiagram
     D->>D: Await Future.delayed(5 seconds)
     D->>PS: Execute -Action restore
     PS->>R: Re-apply Base64 backup
+    PS->>B: Remove backup entry
     PS->>N: Broadcast WM_DEVMODECHANGE
 ```
 
@@ -127,17 +144,19 @@ sequenceDiagram
 
 ### 1. `lib/printing_services.dart`
 Contains the core script strings and helper execution routines:
-- **`_powershellDevModeScript`**: The PowerShell script (embedded as a clean raw string `r'''`) containing Win32 C# type definitions, registry value manipulation, form lookup, and `SendNotifyMessage` broadcast triggers.
+- **`_powershellDevModeScript`**: The PowerShell script (embedded as a clean raw string `r'''` inside the class) containing Win32 C# type definitions, registry value manipulation, form lookup, self-healing backups under `DevModeBackup`, and `SendNotifyMessage` broadcast triggers.
+- **`_powershellHealScript`**: Startup PowerShell script that checks `DevModeBackup` and restores any leftover preferences.
+- **`_healRegistryOnStartup`**: Private helper method called in the `PdfPrintingService` constructor to run the startup recovery script.
+- **`_printLock`**: Asynchronous Mutex chain to serialize print jobs.
 - **`_applyTemporaryPrinterSettings`**:
   - Compiles the PowerShell script to `manage_devmode.ps1` in the temporary folder.
   - Runs with `-Action set` to return the Base64 registry backup.
 - **`_restorePrinterSettings`**:
   - Delays for 5 seconds.
-  - Runs with `-Action restore` to revert changes.
+  - Runs with `-Action restore` to revert changes and clean up `DevModeBackup`.
 - **`directPrint`**:
-  - Calls `_applyTemporaryPrinterSettings`.
-  - Executes `Printing.directPrintPdf` using native configurations.
-  - Executes `_restorePrinterSettings` inside a `finally` block to guarantee safety.
+  - Sequentially chains print execution behind the `_printLock` Mutex.
+  - Calls the internal `_executeDirectPrint` which handles backup, layout creation, and restore.
 
 ### 2. `lib/print_controller.dart`
 Manages the user interface states, checks sheet size validity, and maps values:

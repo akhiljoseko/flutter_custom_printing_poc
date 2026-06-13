@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -98,8 +99,18 @@ class PdfDocumentGenerator implements DocumentGenerator {
 }
 
 /// Concrete implementation of [PrintService] using `printing` and `file_picker`.
-/// Concrete implementation of [PrintService] using `printing` and `file_picker`.
 class PdfPrintingService implements PrintService {
+  /// Asynchronous lock used to serialize direct printing requests.
+  /// Prevents concurrent registry modification conflicts during print execution.
+  Future<void> _printLock = Future.value();
+
+  /// Creates a [PdfPrintingService] and triggers a self-healing registry recovery on startup.
+  PdfPrintingService() {
+    if (Platform.isWindows) {
+      _healRegistryOnStartup();
+    }
+  }
+
   @override
   Future<List<PrinterDevice>> getAvailablePrinters() async {
     try {
@@ -133,6 +144,31 @@ class PdfPrintingService implements PrintService {
 
   @override
   Future<bool> directPrint(
+    PrinterDevice printer,
+    Uint8List docBytes,
+    SheetSize sheetSize,
+  ) async {
+    bool success = false;
+    final previousLock = _printLock;
+    final completer = Completer<void>();
+    _printLock = completer.future;
+
+    try {
+      // Wait for any previous print job execution queue to clear
+      await previousLock;
+      success = await _executeDirectPrint(printer, docBytes, sheetSize);
+    } catch (_) {
+      success = false;
+    } finally {
+      // Release the lock for subsequent queued printing commands
+      completer.complete();
+    }
+
+    return success;
+  }
+
+  /// Internal implementation of direct print execution.
+  Future<bool> _executeDirectPrint(
     PrinterDevice printer,
     Uint8List docBytes,
     SheetSize sheetSize,
@@ -271,6 +307,27 @@ class PdfPrintingService implements PrintService {
     }
   }
 
+  /// Scans for and restores any leftover print preferences backups on application startup.
+  /// This ensures that if the application was unexpectedly terminated during a print job,
+  /// the user's printer registry settings are healed back to their original state.
+  Future<void> _healRegistryOnStartup() async {
+    try {
+      final tempDir = Directory.systemTemp;
+      final scriptFile = File('${tempDir.path}/heal_devmode.ps1');
+      await scriptFile.writeAsString(_powershellHealScript);
+
+      await Process.run('powershell', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptFile.path,
+      ]);
+    } catch (_) {
+      // Fallback silently on startup
+    }
+  }
+
   /// Helper function to configure temporary custom sheet settings in the registry.
   /// Modifies the standard DEVMODE fields in both DevModes2 (active Win10/11 preferences)
   /// and DevModePerUser keys, then invalidates the spooler cache via WM_DEVMODECHANGE.
@@ -342,13 +399,12 @@ class PdfPrintingService implements PrintService {
       // Fallback gracefully
     }
   }
-}
 
-/// PowerShell script that backs up, modifies, and restores DEVMODE printer preferences
-/// in the registry (specifically HKCU:\Printers\DevModes2 and HKCU:\Printers\DevModePerUser)
-/// to apply a custom page size temporarily. It also invalidates the winspool printer cache
-/// in running processes by broadcasting the WM_DEVMODECHANGE window message.
-const String _powershellDevModeScript = r'''
+  /// PowerShell script that backs up, modifies, and restores DEVMODE printer preferences
+  /// in the registry (specifically HKCU:\Printers\DevModes2 and HKCU:\Printers\DevModePerUser)
+  /// to apply a custom page size temporarily. It also invalidates the winspool printer cache
+  /// in running processes by broadcasting the WM_DEVMODECHANGE window message.
+  static const String _powershellDevModeScript = r'''
 param (
     [string]$Action,
     [string]$PrinterName,
@@ -413,6 +469,7 @@ public class Win32Notifier {
 "@
 
 $regKeys = @("HKCU:\Printers\DevModes2", "HKCU:\Printers\DevModePerUser")
+$backupPath = "HKCU:\Printers\DevModeBackup"
 
 function Set-Int16($arr, $offset, $value) {
     $b = [System.BitConverter]::GetBytes([Int16]$value)
@@ -485,6 +542,12 @@ if ($Action -eq "set") {
         }
     } catch {}
 
+    # Write backup entry in DevModeBackup key for self-healing
+    if (-not (Test-Path $backupPath)) {
+        New-Item -Path "HKCU:\Printers" -Name "DevModeBackup" -Force | Out-Null
+    }
+    Set-ItemProperty -Path $backupPath -Name $PrinterName -Value $originalBackup -Force | Out-Null
+
     $modifiedBytes = $val.Clone()
     $fields = Get-Int32 $modifiedBytes 72
     $fields = $fields -bor (0x1 -bor 0x2 -bor 0x4 -bor 0x8)
@@ -516,6 +579,11 @@ if ($Action -eq "set") {
     Write-Output "BACKUP:$originalBackup"
 }
 elseif ($Action -eq "restore") {
+    # Remove backup key entry since we are restoring successfully
+    if (Test-Path $backupPath) {
+        Remove-ItemProperty -Path $backupPath -Name $PrinterName -ErrorAction SilentlyContinue
+    }
+
     if ($BackupBase64 -eq "NONE" -or $BackupBase64 -eq $null -or $BackupBase64 -eq "") {
         foreach ($rk in $regKeys) {
             Remove-ItemProperty -Path $rk -Name $PrinterName -ErrorAction SilentlyContinue
@@ -545,9 +613,9 @@ elseif ($Action -eq "restore") {
 }
 ''';
 
-/// PowerShell script that lists all paper sizes (forms) supported by the printer,
-/// returning their names, width, and height in millimeters as a JSON array.
-const String _powershellListPapersScript = r'''
+  /// PowerShell script that lists all paper sizes (forms) supported by the printer,
+  /// returning their names, width, and height in millimeters as a JSON array.
+  static const String _powershellListPapersScript = r'''
 param (
     [string]$PrinterName
 )
@@ -563,3 +631,61 @@ $settings.PaperSizes | ForEach-Object {
 } | ConvertTo-Json
 ''';
 
+  /// PowerShell script that scans HKCU:\Printers\DevModeBackup and restores any leftover
+  /// settings, then invalidates the caches, cleaning up the registry.
+  static const String _powershellHealScript = r'''
+$notifyCode = @"
+using System;
+using System.Runtime.InteropServices;
+
+public class Win32Notifier {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool SendNotifyMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+
+    private static readonly IntPtr HWND_BROADCAST = (IntPtr)0xffff;
+    private const uint WM_DEVMODECHANGE = 0x001B;
+
+    public static void Notify(string printerName) {
+        SendNotifyMessage(HWND_BROADCAST, WM_DEVMODECHANGE, IntPtr.Zero, printerName);
+    }
+}
+"@
+
+$backupPath = "HKCU:\Printers\DevModeBackup"
+$regKeys = @("HKCU:\Printers\DevModes2", "HKCU:\Printers\DevModePerUser")
+
+if (Test-Path $backupPath) {
+    $item = Get-Item -Path $backupPath -ErrorAction SilentlyContinue
+    if ($item -ne $null) {
+        foreach ($prop in $item.Property) {
+            $val = $item.GetValue($prop)
+            if ($val -ne $null -and $val -ne "") {
+                $parts = $val.Split('|')
+                if ($parts.Length -eq 2) {
+                    $keyPath = $parts[0]
+                    $bytes = [Convert]::FromBase64String($parts[1])
+                    
+                    # Restore backup bytes to the correct key
+                    Set-ItemProperty -Path $keyPath -Name $prop -Value $bytes -ErrorAction SilentlyContinue
+                    
+                    # Clean up the other registry keys
+                    foreach ($rk in $regKeys) {
+                        if ($rk -ne $keyPath) {
+                            Remove-ItemProperty -Path $rk -Name $prop -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
+            }
+            # Remove from backup registry key
+            Remove-ItemProperty -Path $backupPath -Name $prop -ErrorAction SilentlyContinue
+            
+            # Broadcast notification
+            if (-not ([System.Management.Automation.PSTypeName]"Win32Notifier").Type) {
+                Add-Type -TypeDefinition $notifyCode -ErrorAction SilentlyContinue
+            }
+            [Win32Notifier]::Notify($prop)
+        }
+    }
+}
+''';
+}
