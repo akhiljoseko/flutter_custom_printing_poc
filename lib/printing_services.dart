@@ -1,4 +1,3 @@
-// ignore_for_file: avoid_print
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -359,11 +358,6 @@ elseif (\$Action -eq "restore") {
           targetMm.height.toString(),
         ]);
 
-        print('--- PowerShell SET Action ---');
-        print('Exit Code: ${result.exitCode}');
-        print('Stdout:\n${result.stdout}');
-        print('Stderr:\n${result.stderr}');
-
         if (result.exitCode == 0) {
           final output = result.stdout.toString().trim();
           final match = RegExp(r'BACKUP:(.*)').firstMatch(output);
@@ -388,27 +382,19 @@ elseif (\$Action -eq "restore") {
 
       return await Printing.directPrintPdf(
         printer: targetPrinter,
-        onLayout: (PdfPageFormat format) async {
-          print('--- Dart onLayout Callback ---');
-          print('DC Page size width: ${format.width} (${(format.width / 72 * 25.4).toStringAsFixed(1)} mm)');
-          print('DC Page size height: ${format.height} (${(format.height / 72 * 25.4).toStringAsFixed(1)} mm)');
-          print('DC Margins: L=${format.marginLeft}, T=${format.marginTop}, R=${format.marginRight}, B=${format.marginBottom}');
-          return docBytes;
-        },
+        onLayout: (PdfPageFormat format) async => docBytes,
         format: pageFormat,
         usePrinterSettings: true,
       );
     } catch (e) {
-      print('--- directPrint Exception: $e ---');
       return false;
     } finally {
       if (isWindows && backupBase64 != null) {
         // Delay restoring registry to allow the spooler to fully process the job.
-        print('--- Delaying registry restore by 5 seconds ---');
         await Future.delayed(const Duration(seconds: 5));
 
         // 3. Restore the original DEVMODE back to registry
-        final restoreResult = await Process.run('powershell', [
+        await Process.run('powershell', [
           '-NoProfile',
           '-ExecutionPolicy',
           'Bypass',
@@ -421,10 +407,6 @@ elseif (\$Action -eq "restore") {
           '-BackupBase64',
           backupBase64,
         ]);
-        print('--- PowerShell RESTORE Action ---');
-        print('Exit Code: ${restoreResult.exitCode}');
-        print('Stdout:\n${restoreResult.stdout}');
-        print('Stderr:\n${restoreResult.stderr}');
       }
     }
   }
