@@ -27,7 +27,8 @@ graph TD
     A[main.dart - UI Layer] -->|Uses| B[PrintController - State & Validation]
     B -->|Calls Abstraction| C[PrintService - Abstraction]
     B -->|Calls Abstraction| D[DocumentGenerator - Abstraction]
-    C -->|Implemented by| E[PdfPrintingService - Windows Native Integration]
+    C -->|Implemented on Windows| E[WindowsPrintingService]
+    C -->|Implemented on Android| E2[AndroidPrintingService]
     D -->|Implemented by| F[PdfDocumentGenerator - PDF Generation]
     E -->|Writes & Runs| G[manage_devmode.ps1 - PowerShell Script]
     G -->|Modifies| H[HKCU Registry]
@@ -39,10 +40,12 @@ graph TD
    - `SheetSize` & `RectangleBounds`: Pure data structures representing the coordinates.
 2. **State Management ([print_controller.dart](file:///g:/GitHub/print_demo/lib/print_controller.dart))**:
    - Manages input configurations (width, height, X, Y bounds) and enforces boundaries (ensuring the rectangle shape fits within the configured sheet size).
-3. **Document Generator ([printing_services.dart: PdfDocumentGenerator](file:///g:/GitHub/print_demo/lib/printing_services.dart#L42-L98))**:
+3. **Document Generator ([printing_services.dart: PdfDocumentGenerator](file:///g:/GitHub/print_demo/lib/printing_services.dart#L43-L99))**:
    - Uses the `pdf` package to construct page structures and place vector drawings on coordinates in real-time.
-4. **Print Service ([printing_services.dart: PdfPrintingService](file:///g:/GitHub/print_demo/lib/printing_services.dart#L101-L430))**:
-   - Coordinates the Windows native print process by executing background scripts and communicating with the `printing` package.
+4. **Windows Print Service ([windows_printing_service.dart: WindowsPrintingService](file:///g:/GitHub/print_demo/lib/windows_printing_service.dart))**:
+   - Coordinates the Windows native print process by executing background scripts and temporarily modifying the user registry.
+5. **Android Print Service ([android_printing_service.dart: AndroidPrintingService](file:///g:/GitHub/print_demo/lib/android_printing_service.dart))**:
+   - Handles printing on Android devices, passing custom media sizes programmatically to the native print dialog spooler.
 
 ---
 
@@ -94,7 +97,7 @@ During development, standard printing methods failed, resulting in alignment dis
 * **The Problem**:
   - Because the printer preference registry key (`DevModes2`) is a single global state per printer, if the user triggers multiple direct print jobs concurrently, the settings of the different jobs will clash and overwrite each other (e.g. Job B restoring preferences while Job A is starting).
 * **The Solution**:
-  - We implemented a **Serialized Print Queue (Mutex)** inside `PdfPrintingService` using a Future chain lock (`_printLock = _printLock.then(...)`).
+  - We implemented a **Serialized Print Queue (Mutex)** inside `WindowsPrintingService` using a Future chain lock (`_printLock = _printLock.then(...)`).
   - This ensures that subsequent calls to `directPrint` queue themselves and only execute after the previous print job's 5-second restoration delay has completed and the registry is clean.
 
 ### Challenge 6: Unexpected Application Termination (App Crash)
@@ -102,7 +105,7 @@ During development, standard printing methods failed, resulting in alignment dis
   - If the application crashes, gets terminated by the system, or suffers a power loss during the active 5-second print job setting override, the registry backup restore step is skipped. The user's printer is left in a state configured to the custom sheet layout permanently.
 * **The Solution**:
   - **Self-Healing Registry Recovery on Startup**: During a print job's `set` operation, the PowerShell script writes the Base64 configuration backup to a dedicated backup registry key `HKCU:\Printers\DevModeBackup` matching the printer's name. It only deletes this entry upon successful restoration.
-  - When `PdfPrintingService` is instantiated on application startup, the constructor triggers `_healRegistryOnStartup()`, which runs a PowerShell script to scan `HKCU:\Printers\DevModeBackup`. If it finds any leftover entries, it restores them back to their printers and deletes the backup key.
+  - When `WindowsPrintingService` is instantiated on application startup, the constructor triggers `_healRegistryOnStartup()`, which runs a PowerShell script to scan `HKCU:\Printers\DevModeBackup`. If it finds any leftover entries, it restores them back to their printers and deletes the backup key.
 
 ---
 
@@ -143,10 +146,16 @@ sequenceDiagram
 ## 📁 Key Files & Implementation Details
 
 ### 1. `lib/printing_services.dart`
-Contains the core script strings and helper execution routines:
+Contains the core platform-agnostic service interfaces:
+- **`DocumentGenerator`**: Abstraction for generating documents.
+- **`PrintService`**: Abstraction for printer interactions.
+- **`PdfDocumentGenerator`**: Implementation using the `pdf` package to generate layout PDFs.
+
+### 2. `lib/windows_printing_service.dart`
+Contains the Windows-specific implementation details (`WindowsPrintingService`):
 - **`_powershellDevModeScript`**: The PowerShell script (embedded as a clean raw string `r'''` inside the class) containing Win32 C# type definitions, registry value manipulation, form lookup, self-healing backups under `DevModeBackup`, and `SendNotifyMessage` broadcast triggers.
 - **`_powershellHealScript`**: Startup PowerShell script that checks `DevModeBackup` and restores any leftover preferences.
-- **`_healRegistryOnStartup`**: Private helper method called in the `PdfPrintingService` constructor to run the startup recovery script.
+- **`_healRegistryOnStartup`**: Private helper method called in the `WindowsPrintingService` constructor to run the startup recovery script.
 - **`_printLock`**: Asynchronous Mutex chain to serialize print jobs.
 - **`_applyTemporaryPrinterSettings`**:
   - Compiles the PowerShell script to `manage_devmode.ps1` in the temporary folder.
@@ -158,6 +167,13 @@ Contains the core script strings and helper execution routines:
   - Sequentially chains print execution behind the `_printLock` Mutex.
   - Calls the internal `_executeDirectPrint` which handles backup, layout creation, and restore.
 
+### 3. `lib/android_printing_service.dart`
+Contains the Android-specific implementation details (`AndroidPrintingService`):
+- **`printWithDialog`**: Launches the native Android print preview dialog (`PrintActivity`) with the page attributes pre-configured to our custom width and height.
+- **`directPrint`**: Bypasses silent printing block by falling back to `printWithDialog` since silent/headless PDF printing is prevented by the Android sandbox.
+- **`getAvailablePrinters`**: Returns an empty list because printer discovery is blocked by the Android security subsystem. The user selects the printer within the native print preview window.
+- **`verifyPaperSizeSupported`**: Defaults to `true` since printer capability checks are not supported programmatically under the Android API sandbox. The spooler automatically formats to the custom sheet attributes.
+
 ### 2. `lib/print_controller.dart`
 Manages the user interface states, checks sheet size validity, and maps values:
 - Prevent shapes from exceeding page margins:
@@ -167,13 +183,14 @@ Manages the user interface states, checks sheet size validity, and maps values:
   }
   ```
 
-### 3. `lib/main.dart`
-Contains a dynamic preview canvas. It calculates a scaling factor based on screen space and draws the page grid and the custom rectangle in real-time, representing what will physically be output.
+### 4. `lib/main.dart`
+Contains a dynamic preview canvas. It calculates a scaling factor based on screen space and draws the page grid and the custom rectangle in real-time, representing what will physically be output. It also selects the platform-aware print service using dynamic OS checks (`Platform.isWindows` vs `Platform.isAndroid`).
 
 ---
 
 ## 🏃 Verification and Testing
 
+### Windows Verification
 To verify the custom sheet printing on standard printers:
 1. **Register Custom Page Size**: In Windows Print Server Properties, create a form matching your sheet dimensions (e.g. `180 x 300 mm`) named `"15-sticker-sheet"`.
 2. **Start the Application**:
@@ -184,3 +201,15 @@ To verify the custom sheet printing on standard printers:
 4. **Inspect & Verify**:
    - The printout will align perfectly on the sheet with no 15 mm coordinate shift.
    - The print preferences in Windows settings remain completely untouched (confirming the backup/restore cycle completed successfully).
+
+### Android Verification
+To verify the custom sheet setup on Android:
+1. **Start the Application**:
+   ```bash
+   flutter run -d android
+   ```
+2. **Submit Job**: Configure custom dimensions (e.g. `180 x 300 mm`) and click **Open System Print Dialog** (or **Direct Print**, which falls back to the dialog).
+3. **Inspect & Verify**:
+   - The Android print preview window launches.
+   - **Custom Sheet Attributes**: The sheet size is dynamically set to our custom `180 x 300 mm` size programmatically. The user is *not* required to enter any custom paper dimensions or select them in settings.
+   - **Automatic Layout Matching**: The print preview content automatically aligns inside the custom-shaped sticker canvas.

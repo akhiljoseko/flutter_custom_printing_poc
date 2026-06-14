@@ -3,9 +3,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'dart:io';
+
+import 'android_printing_service.dart';
 import 'print_controller.dart';
 import 'printing_domain.dart';
 import 'printing_services.dart';
+import 'windows_printing_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,7 +17,15 @@ void main() {
     MultiProvider(
       providers: [
         Provider<DocumentGenerator>(create: (_) => PdfDocumentGenerator()),
-        Provider<PrintService>(create: (_) => PdfPrintingService()),
+        Provider<PrintService>(
+          create: (_) {
+            if (Platform.isWindows) {
+              return WindowsPrintingService();
+            } else {
+              return AndroidPrintingService();
+            }
+          },
+        ),
         ChangeNotifierProvider<PrintController>(
           create: (context) => PrintController(
             documentGenerator: context.read<DocumentGenerator>(),

@@ -1,8 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:print_demo/main.dart';
+import 'dart:io';
+import 'package:print_demo/android_printing_service.dart';
 import 'package:print_demo/print_controller.dart';
 import 'package:print_demo/printing_services.dart';
+import 'package:print_demo/windows_printing_service.dart';
 
 void main() {
   testWidgets('Printing POC main UI build and load test', (WidgetTester tester) async {
@@ -14,7 +17,13 @@ void main() {
             create: (_) => PdfDocumentGenerator(),
           ),
           Provider<PrintService>(
-            create: (_) => PdfPrintingService(),
+            create: (_) {
+              if (Platform.isWindows) {
+                return WindowsPrintingService();
+              } else {
+                return AndroidPrintingService();
+              }
+            },
           ),
           ChangeNotifierProvider<PrintController>(
             create: (context) => PrintController(
